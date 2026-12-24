@@ -90,7 +90,6 @@ class ZFrameRegistrationWithROIWidget(ScriptedLoadableModuleWidget, ModuleWidget
     ScriptedLoadableModuleWidget.setup(self)
     self.logic = ZFrameRegistrationWithROILogic()
     self.setupSliceWidgets()
-    self.annotationLogic = slicer.modules.annotations.logic()
     self.zFrameRegistrationClass = OpenSourceZFrameRegistration
     self.roiObserverTag = None
     self.coverTemplateROI = None
@@ -163,11 +162,12 @@ class ZFrameRegistrationWithROIWidget(ScriptedLoadableModuleWidget, ModuleWidget
       self.setBackgroundAndForegroundIDs(foregroundVolumeID=None, backgroundVolumeID=self.logic.templateVolume.GetID())
       self.redSliceNode.SetSliceVisible(True)
       if self.zFrameRegistrationClass is OpenSourceZFrameRegistration:
-        self.addROIObserver()
+        self.createROI()
         self.setROIMode(True)
 
   def resetZFrameRegistration(self):
     self.logic.clearVolumeNodes()
+    self.removeROIObserver()
     if self.coverTemplateROI:
       slicer.mrmlScene.RemoveNode(self.coverTemplateROI)
       self.coverTemplateROI = None
@@ -189,40 +189,45 @@ class ZFrameRegistrationWithROIWidget(ScriptedLoadableModuleWidget, ModuleWidget
     self.greenCompositeNode.SetBackgroundVolumeID(backgroundVolumeID)
     self.greenSliceNode.SetOrientationToCoronal()
 
-  def addROIObserver(self):
-    @vtk.calldata_type(vtk.VTK_OBJECT)
-    def onNodeAdded(caller, event, calldata):
-      node = calldata
-      if isinstance(node, slicer.vtkMRMLAnnotationROINode):
-        self.removeROIObserver()
-        self.coverTemplateROI = node
-        self.runZFrameRegistrationButton.enabled = self.isRegistrationPossible()
+  def createROI(self):
+    self.coverTemplateROI = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "CoverTemplateROI")
+    self.coverTemplateROI.CreateDefaultDisplayNodes()
+    # Only show the outline of the ROI to not obscure the image
+    self.coverTemplateROI.GetDisplayNode().SetFillVisibility(False)
+    self.coverTemplateROI.GetDisplayNode().SetPropertiesLabelVisibility(False)
+    self.addROIObserver()
 
-    if self.roiObserverTag:
-      self.removeROIObserver()
-    self.roiObserverTag = slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, onNodeAdded)
+  def addROIObserver(self):
+    self.removeROIObserver()
+    self.roiObserverTag = self.coverTemplateROI.AddObserver(slicer.vtkMRMLMarkupsNode.PointPositionDefinedEvent,
+                                                            self.onROIPointPositionDefined)
+
+  def onROIPointPositionDefined(self, caller, event):
+    self.runZFrameRegistrationButton.enabled = self.isRegistrationPossible()
 
   def isRegistrationPossible(self):
-    return self.coverTemplateROI is not None and self.logic.templateVolume
+    # The ROI can be used only after both of its corners are placed
+    return (self.logic.templateVolume is not None and self.coverTemplateROI is not None
+            and self.coverTemplateROI.GetControlPointPlacementComplete())
 
   def removeROIObserver(self):
     if self.roiObserverTag:
-      self.roiObserverTag = slicer.mrmlScene.RemoveObserver(self.roiObserverTag)
+      self.coverTemplateROI.RemoveObserver(self.roiObserverTag)
+      self.roiObserverTag = None
 
   def setROIMode(self, mode):
-    mrmlScene = self.annotationLogic.GetMRMLScene()
-    selectionNode = mrmlScene.GetNthNodeByClass(0, "vtkMRMLSelectionNode")
-    selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLAnnotationROINode")
-    if mode == False:
-      self.annotationLogic.StopPlaceMode(False)
+    interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+    if mode:
+      slicer.modules.markups.logic().SetActiveList(self.coverTemplateROI)
+      interactionNode.SwitchToSinglePlaceMode()
     else:
-      self.annotationLogic.StartPlaceMode(False)
+      interactionNode.SwitchToViewTransformMode()
 
   def onApplyZFrameRegistrationButtonClicked(self):
     self.retryZFrameRegistrationButton.enabled = True
     zFrameTemplateVolume = self.logic.templateVolume
     try:
-      self.annotationLogic.SetAnnotationLockedUnlocked(self.coverTemplateROI.GetID())
+      self.coverTemplateROI.SetLocked(True)
 
       if not self.zFrameRegistrationManualIndexesGroupBox.checked:
         self.logic.runZFrameOpenSourceRegistration(zFrameTemplateVolume, self.coverTemplateROI)
@@ -239,7 +244,7 @@ class ZFrameRegistrationWithROIWidget(ScriptedLoadableModuleWidget, ModuleWidget
       self.logic.zFrameModelNode.SetDisplayVisibility(True)
     except AttributeError as exc:
       slicer.util.errorDisplay("An error occurred. For further information click 'Show Details...'",
-                               windowTitle=self.__class__.__name__, detailedText=str(exc.message))
+                               windowTitle=self.__class__.__name__, detailedText=str(exc))
 
   def onRetryZFrameRegistrationButtonClicked(self):
     self.activateZFrameRegistration()
@@ -320,7 +325,10 @@ class ZFrameRegistrationWithROILogic(ScriptedLoadableModuleLogic, ModuleLogicMix
       self.zFrameModelNode = None
     currentFilePath = os.path.dirname(os.path.realpath(__file__))
     zFrameModelPath = os.path.join(currentFilePath, "Resources", "zframe", self.ZFRAME_MODEL_PATH)
-    _, self.zFrameModelNode = slicer.util.loadModel(zFrameModelPath, returnNode=True)
+    # The model file does not specify its coordinate system. It must be loaded as RAS, because by default
+    # Slicer assumes LPS, which would rotate the model by 180 degrees relative to the image.
+    self.zFrameModelNode = slicer.util.loadNodeFromFile(zFrameModelPath, "ModelFile",
+                                                        {"coordinateSystem": slicer.vtkMRMLStorageNode.CoordinateSystemRAS})
     self.zFrameModelNode.SetName(self.ZFRAME_MODEL_NAME)
     modelDisplayNode = self.zFrameModelNode.GetDisplayNode()
     modelDisplayNode.SetColor(1, 1, 0)
@@ -346,7 +354,7 @@ class ZFrameRegistrationWithROILogic(ScriptedLoadableModuleLogic, ModuleLogicMix
 
   def getROIMinCenterMaxSliceNumbers(self, coverTemplateROI):
     center = [0.0, 0.0, 0.0]
-    coverTemplateROI.GetXYZ(center)
+    coverTemplateROI.GetCenterWorld(center)
     bounds = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     coverTemplateROI.GetRASBounds(bounds)
     pMin = [bounds[0], bounds[2], bounds[4]]
@@ -355,8 +363,7 @@ class ZFrameRegistrationWithROILogic(ScriptedLoadableModuleLogic, ModuleLogicMix
             self.getIJKForXYZ(self.redSliceWidget, pMax)[2]]
 
   def getStartEndWithConnectedComponents(self, volume, center):
-    address = sitkUtils.GetSlicerITKReadWriteAddress(volume.GetName())
-    image = sitk.ReadImage(address)
+    image = sitkUtils.PullVolumeFromSlicer(volume)
     start = self.getStartSliceUsingConnectedComponents(center, image)
     end = self.getEndSliceUsingConnectedComponents(center, image)
     return start, end
@@ -387,7 +394,7 @@ class ZFrameRegistrationWithROILogic(ScriptedLoadableModuleLogic, ModuleLogicMix
     self.otsuFilter.SetInsideValue(0)
     self.otsuFilter.SetOutsideValue(1)
     otsuITKVolume = self.otsuFilter.Execute(inputVolume)
-    return sitkUtils.PushToSlicer(otsuITKVolume, "otsuITKVolume", 0, True)
+    return sitkUtils.PushVolumeToSlicer(otsuITKVolume, name="otsuITKVolume")
 
 
 class ZFrameRegistrationWithROITest(ScriptedLoadableModuleTest):
@@ -440,7 +447,7 @@ class ZFrameRegistrationWithROITest(ScriptedLoadableModuleTest):
     self.delayDisplay('Finished with loading')
 
     zFrameRegistrationLogic = ZFrameRegistrationWithROILogic()
-    ROINode = slicer.vtkMRMLAnnotationROINode()
+    ROINode = slicer.vtkMRMLMarkupsROINode()
     ROINode.SetName("ROINodeForCropping")
     ROICenterPoint = [-6.91920280456543, 15.245062828063965, -101.13504791259766]
     ROINode.SetXYZ(ROICenterPoint)
@@ -545,4 +552,4 @@ if __name__ == "__main__":
 
   print(sys.argv)
 
-  slicelet = ZFrameRegistrationWithROISlicelet()        
+  slicelet = ZFrameRegistrationWithROISlicelet()
